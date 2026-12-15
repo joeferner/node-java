@@ -5,6 +5,13 @@
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
+  "mounts": [
+    "source=node-java-claude-${devcontainerId},target=/home/node/.claude,type=volume",
+    "source=node-java-gh-${devcontainerId},target=/home/node/.config/gh,type=volume"
+  ],
+  "containerEnv": {
+    "CLAUDE_CONFIG_DIR": "/home/node/.claude"
+  },
   "runArgs": [],
   "customizations": {
     "vscode": {
