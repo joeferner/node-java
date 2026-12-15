@@ -27,9 +27,9 @@
   },
   "dependencies": {
     "find-java-home": "^2.0.0",
-    "glob": "^14.0.3",
+    "glob": "^15.0.5",
     "nan": "^2.30.0",
-    "node-gyp": "^13.1.0"
+    "node-gyp": "^13.2.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
@@ -59,6 +59,6 @@
   "main": "./index.js",
   "types": "./java.d.ts",
   "overrides": {
-    "minimatch": "^11.0.1"
+    "minimatch": "^11.0.13"
   }
 }
