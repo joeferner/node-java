@@ -434,24 +434,100 @@ jobjectArray v8ToJava(JNIEnv *env, Nan::NAN_METHOD_ARGS_TYPE args, int start, in
   return results;
 }
 
-std::string javaExceptionToString(JNIEnv *env, jthrowable ex) {
+// Formatting a Java exception allocates on the Java heap, and the exception is
+// often an OutOfMemoryError. Nothing here may assert or recurse back into
+// checkJavaException: each step that fails falls back to a plainer message.
+#define NODE_JAVA_CLEAR_AND_RETURN(value)                                                                              \
+  if (env->ExceptionCheck()) {                                                                                         \
+    env->ExceptionClear();                                                                                             \
+    return value;                                                                                                      \
+  }
+
+static std::string safeJavaToString(JNIEnv *env, jstring str) {
+  if (str == NULL) {
+    return "";
+  }
+  const char *chars = env->GetStringUTFChars(str, NULL);
+  NODE_JAVA_CLEAR_AND_RETURN("");
+  if (chars == NULL) {
+    return "";
+  }
+  std::string result(chars);
+  env->ReleaseStringUTFChars(str, chars);
+  return result;
+}
+
+static std::string javaStackTraceToString(JNIEnv *env, jthrowable ex) {
   jclass stringWriterClazz = env->FindClass("java/io/StringWriter");
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jmethodID stringWriter_constructor = env->GetMethodID(stringWriterClazz, "<init>", "()V");
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jmethodID stringWriter_toString = env->GetMethodID(stringWriterClazz, "toString", "()Ljava/lang/String;");
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jobject stringWriter = env->NewObject(stringWriterClazz, stringWriter_constructor);
+  NODE_JAVA_CLEAR_AND_RETURN("");
 
   jclass printWriterClazz = env->FindClass("java/io/PrintWriter");
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jmethodID printWriter_constructor = env->GetMethodID(printWriterClazz, "<init>", "(Ljava/io/Writer;)V");
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jobject printWriter = env->NewObject(printWriterClazz, printWriter_constructor, stringWriter);
+  NODE_JAVA_CLEAR_AND_RETURN("");
 
   jclass throwableClazz = env->FindClass("java/lang/Throwable");
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jmethodID throwable_printStackTrace = env->GetMethodID(throwableClazz, "printStackTrace", "(Ljava/io/PrintWriter;)V");
-  env->CallObjectMethod(ex, throwable_printStackTrace, printWriter);
-  checkJavaException(env);
+  NODE_JAVA_CLEAR_AND_RETURN("");
+  env->CallVoidMethod(ex, throwable_printStackTrace, printWriter);
+  NODE_JAVA_CLEAR_AND_RETURN("");
   jstring strObj = (jstring)env->CallObjectMethod(stringWriter, stringWriter_toString);
-  checkJavaException(env);
+  NODE_JAVA_CLEAR_AND_RETURN("");
 
-  return javaToString(env, strObj);
+  return safeJavaToString(env, strObj);
+}
+
+static std::string javaThrowableToString(JNIEnv *env, jthrowable ex) {
+  jclass throwableClazz = env->FindClass("java/lang/Throwable");
+  NODE_JAVA_CLEAR_AND_RETURN("");
+  jmethodID throwable_toString = env->GetMethodID(throwableClazz, "toString", "()Ljava/lang/String;");
+  NODE_JAVA_CLEAR_AND_RETURN("");
+  jstring strObj = (jstring)env->CallObjectMethod(ex, throwable_toString);
+  NODE_JAVA_CLEAR_AND_RETURN("");
+  return safeJavaToString(env, strObj);
+}
+
+std::string javaExceptionToString(JNIEnv *env, jthrowable ex) {
+  if (ex == NULL) {
+    return "(null exception)";
+  }
+  std::string result = javaStackTraceToString(env, ex);
+  if (result.empty()) {
+    result = javaThrowableToString(env, ex);
+  }
+  if (result.empty()) {
+    result = "Java exception that could not be formatted (the Java heap may be exhausted)";
+  }
+  return result;
+}
+
+// A VirtualMachineError (OutOfMemoryError, StackOverflowError) is not wrapped
+// as `cause`: wrapping makes more Java calls, which fail the same way.
+static bool isVirtualMachineError(JNIEnv *env, jthrowable ex) {
+  jclass vmErrorClazz = env->FindClass("java/lang/VirtualMachineError");
+  NODE_JAVA_CLEAR_AND_RETURN(true);
+  return vmErrorClazz == NULL || env->IsInstanceOf(ex, vmErrorClazz);
+}
+
+static std::string &lastLookupError() {
+  static thread_local std::string error;
+  return error;
+}
+
+static jobject lookupFailed(JNIEnv *env, const std::string &what) {
+  jthrowable ex = env->ExceptionOccurred();
+  env->ExceptionClear();
+  lastLookupError() = "Could not look up " + what + ": " + javaExceptionToString(env, ex);
+  return NULL;
 }
 
 v8::Local<v8::Value> javaExceptionToV8(Java *java, JNIEnv *env, jthrowable ex, const std::string &alternateMessage) {
@@ -462,6 +538,9 @@ v8::Local<v8::Value> javaExceptionToV8(Java *java, JNIEnv *env, jthrowable ex, c
     msg << "\n" << javaExceptionToString(env, ex);
 
     v8::Local<v8::Value> v8ex = v8::Exception::Error(Nan::New<v8::String>(msg.str().c_str()).ToLocalChecked());
+    if (isVirtualMachineError(env, ex)) {
+      return v8ex;
+    }
     if (hasSetFailed(((v8::Object *)*v8ex)
                          ->Set(Nan::GetCurrentContext(), Nan::New<v8::String>("cause").ToLocalChecked(),
                                javaToV8(java, env, ex)))) {
@@ -781,6 +860,7 @@ jobjectArray javaObjectArrayToClasses(JNIEnv *env, jobjectArray objs) {
 }
 
 jobject javaFindMethod(JNIEnv *env, jclass clazz, const std::string &methodName, jobjectArray methodArgs) {
+  lastLookupError().clear();
   std::string::size_type parenLoc = methodName.find("(");
   if (parenLoc != std::string::npos) {
     jobject method = NULL;
@@ -819,9 +899,14 @@ jobject javaFindMethod(JNIEnv *env, jclass clazz, const std::string &methodName,
     const char *methodNameCStr = methodName.c_str();
     jstring methodNameJavaStr = env->NewStringUTF(methodNameCStr);
     jobjectArray methodArgClasses = javaObjectArrayToClasses(env, methodArgs);
+    if (env->ExceptionCheck()) {
+      return lookupFailed(env, "method \"" + methodName + "\"");
+    }
     jobject method = env->CallStaticObjectMethod(methodUtilsClazz, methodUtils_getMatchingAccessibleMethod, clazz,
                                                  methodNameJavaStr, methodArgClasses);
-    checkJavaException(env);
+    if (env->ExceptionCheck()) {
+      return lookupFailed(env, "method \"" + methodName + "\"");
+    }
     return method;
   }
 }
@@ -834,14 +919,20 @@ void javaCastArguments(JNIEnv *env, jobjectArray methodArgs, jobject method) {
 }
 
 jobject javaFindConstructor(JNIEnv *env, jclass clazz, jobjectArray methodArgs) {
+  lastLookupError().clear();
   jclass constructorUtilsClazz = env->FindClass("nodejava/org/apache/commons/lang3/reflect/ConstructorUtils");
   jmethodID constructorUtils_getMatchingAccessibleConstructor =
       env->GetStaticMethodID(constructorUtilsClazz, "getMatchingAccessibleConstructor",
                              "(Ljava/lang/Class;[Ljava/lang/Class;)Ljava/lang/reflect/Constructor;");
   jobjectArray methodArgClasses = javaObjectArrayToClasses(env, methodArgs);
+  if (env->ExceptionCheck()) {
+    return lookupFailed(env, "constructor");
+  }
   jobject method = env->CallStaticObjectMethod(constructorUtilsClazz, constructorUtils_getMatchingAccessibleConstructor,
                                                clazz, methodArgClasses);
-  assertNoException(env);
+  if (env->ExceptionCheck()) {
+    return lookupFailed(env, "constructor");
+  }
   return method;
 }
 
@@ -865,6 +956,13 @@ int dynamicProxyDataVerify(DynamicProxyData *data) {
 
 std::string methodNotFoundToString(JNIEnv *env, jclass clazz, const std::string &methodNameSig, bool constructor,
                                    Nan::NAN_METHOD_ARGS_TYPE args, int argStart, int argEnd) {
+  // The lookup threw rather than finding nothing; report that instead of
+  // making more Java calls to list candidates.
+  if (!lastLookupError().empty()) {
+    std::string error = lastLookupError();
+    lastLookupError().clear();
+    return error;
+  }
   std::ostringstream startOfMessage;
   std::ostringstream msg;
   std::string methodName = methodNameSig.substr(0, methodNameSig.find('('));
