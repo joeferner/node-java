@@ -12,3 +12,4 @@ node-java.cbp
 CMakeLists.txt
 cmake-build-debug/
 hs_err*
+tmp/
