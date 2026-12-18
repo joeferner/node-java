@@ -336,7 +336,9 @@ declare namespace NodeJavaCore {
     newProxy(interfaceName: string, functions: ProxyFunctions): JavaObject;
 
     /**
-     * Stops the running event loop
+     * Releases the handle used to run proxy calls from Java threads on the Node.js thread.
+     * Not needed for the process to exit. After this, calls from Java threads into proxies
+     * throw java.lang.IllegalStateException. Calling it more than once has no effect.
      */
     stop(): void;
   }

@@ -323,6 +323,7 @@ With v0.5.1 a new API is available to make it easier for a complex application t
  * [registerClient](#javaRegisterClient)
  * [registerClientP](#javaRegisterClientP)
  * [ensureJvm](#javaEnsureJvm)
+ * [stop](#javaStop)
 
 ## java objects
  * [Call Method](#javaObjectCallMethod)
@@ -680,6 +681,8 @@ __Example__
     const thread = java.newInstanceSync("java.lang.Thread", myProxy);
     thread.start();
 
+Node.js does not wait for Java threads. If the only thing left to do is a call from a Java thread into a proxy, Node.js may exit before it happens. Keep the process alive yourself (for example with a timer) until the call is done.
+
 ## isJvmCreated 
 
 <a name="javaisJvmCreated" >
@@ -711,6 +714,14 @@ Like java.registerClient, but before and after are assumed to be functions retur
 *java.ensureJvm(callback)**
 
 If the JVM has not yet been created, execute the full JVM initialization process, then call callback function when initialization is complete. If the JVM has been created, just call the callback. Note that the full initialization process includes: 1) executing all registered client *before* hooks, 2) creating the JVM, then 3) executing all registered client *after* hooks.
+
+## stop
+
+<a name="javaStop" >
+
+*java.stop()**
+
+Releases the handle node-java uses to run proxy calls from Java threads on the Node.js thread. node-java does not keep the Node.js process alive, so you don't need to call this for your process to exit. After `stop()`, calls from Java threads into proxies throw `java.lang.IllegalStateException`. Calls into proxies made on the Node.js thread still work. Calling `stop()` more than once has no effect.
 
 
 
