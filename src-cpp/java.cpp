@@ -22,7 +22,11 @@ typedef pthread_t threadId;
 #endif
 
 threadId v8ThreadId;
-bool isDefaultLoopRunning = false;
+// The uv_async_t used to run dynamic proxy calls from Java threads on the v8 thread.
+// It is unref'd so it does not keep the Node.js process alive. Once closed by stop()
+// it is never reopened. Guarded by uvMutex_dynamicProxyJsCall.
+enum AsyncHandleState { ASYNC_HANDLE_UNINITIALIZED, ASYNC_HANDLE_OPEN, ASYNC_HANDLE_CLOSED };
+AsyncHandleState asyncHandleState = ASYNC_HANDLE_UNINITIALIZED;
 
 std::queue<DynamicProxyJsCallData *> queue_dynamicProxyJsCallData;
 uv_mutex_t uvMutex_dynamicProxyJsCall;
@@ -79,7 +83,7 @@ void uvAsyncCb_dynamicProxyJsCall(uv_async_t *handle) {
   Nan::HandleScope scope;
 
   v8ThreadId = my_getThreadId();
-  isDefaultLoopRunning = false; // init as false
+  asyncHandleState = ASYNC_HANDLE_UNINITIALIZED;
 
   uv_mutex_init(&uvMutex_dynamicProxyJsCall);
 
@@ -117,10 +121,14 @@ void uvAsyncCb_dynamicProxyJsCall(uv_async_t *handle) {
 NAN_METHOD(Java::New) {
   Nan::HandleScope scope;
 
-  if (!isDefaultLoopRunning) {
+  uv_mutex_lock(&uvMutex_dynamicProxyJsCall);
+  if (asyncHandleState == ASYNC_HANDLE_UNINITIALIZED) {
     uv_async_init(uv_default_loop(), &uvAsync_dynamicProxyJsCall, uvAsyncCb_dynamicProxyJsCall);
-    isDefaultLoopRunning = true;
+    // don't let this handle keep the process alive (#505)
+    uv_unref((uv_handle_t *)&uvAsync_dynamicProxyJsCall);
+    asyncHandleState = ASYNC_HANDLE_OPEN;
   }
+  uv_mutex_unlock(&uvMutex_dynamicProxyJsCall);
 
   Java *self = new Java();
   self->Wrap(info.This());
@@ -1261,9 +1269,20 @@ NAN_METHOD(Java::instanceOf) {
 }
 
 NAN_METHOD(Java::stop) {
-  if (isDefaultLoopRunning) {
+  uv_mutex_lock(&uvMutex_dynamicProxyJsCall);
+  if (asyncHandleState == ASYNC_HANDLE_OPEN) {
+    asyncHandleState = ASYNC_HANDLE_CLOSED;
+    // fail any calls still queued so their Java threads stop waiting
+    while (!queue_dynamicProxyJsCallData.empty()) {
+      DynamicProxyJsCallData *callData = queue_dynamicProxyJsCallData.front();
+      queue_dynamicProxyJsCallData.pop();
+      callData->throwableClass = "java/lang/IllegalStateException";
+      callData->throwableMessage = "node-java has been stopped";
+      callData->done = DYNAMIC_PROXY_JS_ERROR;
+    }
     uv_close((uv_handle_t *)&uvAsync_dynamicProxyJsCall, NULL);
   }
+  uv_mutex_unlock(&uvMutex_dynamicProxyJsCall);
 }
 
 template <typename T> std::string to_string(T value) {
@@ -1399,9 +1418,16 @@ JNIEXPORT jobject JNICALL Java_node_NodeDynamicProxyClass_callJs(JNIEnv *env, jo
     }
 
     uv_mutex_lock(&uvMutex_dynamicProxyJsCall);
-    queue_dynamicProxyJsCallData.push(&callData); // we wait for work to finish, so ok to pass ref to local var
+    if (asyncHandleState == ASYNC_HANDLE_OPEN) {
+      queue_dynamicProxyJsCallData.push(&callData); // we wait for work to finish, so ok to pass ref to local var
+      // sent while holding the mutex so stop() can't close the handle in between
+      uv_async_send(&uvAsync_dynamicProxyJsCall);
+    } else {
+      callData.throwableClass = "java/lang/IllegalStateException";
+      callData.throwableMessage = "node-java has been stopped";
+      callData.done = DYNAMIC_PROXY_JS_ERROR;
+    }
     uv_mutex_unlock(&uvMutex_dynamicProxyJsCall);
-    uv_async_send(&uvAsync_dynamicProxyJsCall);
 
     while (!callData.done) {
       my_sleep(100);
