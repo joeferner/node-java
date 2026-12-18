@@ -5,12 +5,21 @@
   "features": {
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
+  // Make sure host-side bind mount sources exist before the container is created.
+  "initializeCommand": "sh .devcontainer/initialize.sh",
+  // Mount the project at the same path as on the host so Claude Code
+  // conversation history (keyed by project path) is shared with the host.
+  "workspaceMount": "source=${localWorkspaceFolder},target=${localWorkspaceFolder},type=bind",
+  "workspaceFolder": "${localWorkspaceFolder}",
+  // Share host credentials/state: SSH keys (git), gh login, Claude Code.
   "mounts": [
-    "source=node-java-claude-${devcontainerId},target=/home/node/.claude,type=volume",
-    "source=node-java-gh-${devcontainerId},target=/home/node/.config/gh,type=volume"
+    "source=${localEnv:HOME}/.ssh,target=/home/node/.ssh,readonly,type=bind",
+    "source=${localEnv:HOME}/.config/gh,target=/home/node/.config/gh,type=bind",
+    "source=${localEnv:HOME}/.claude,target=/home/node/.claude,type=bind",
+    "source=${localEnv:HOME}/.claude.json,target=/home/node/.claude.json,type=bind"
   ],
-  "containerEnv": {
-    "CLAUDE_CONFIG_DIR": "/home/node/.claude"
+  "remoteEnv": {
+    "SSH_AUTH_SOCK": "${localEnv:SSH_AUTH_SOCK}"
   },
   "runArgs": [],
   "customizations": {
@@ -20,8 +29,10 @@
         "bierner.markdown-emoji",
         "smulyono.reveal",
         "ms-azuretools.vscode-docker",
-        "ms-vscode.cpptools-extension-pack"
+        "ms-vscode.cpptools-extension-pack",
+        "anthropic.claude-code"
       ]
     }
-  }
+  },
+  "remoteUser": "node"
 }
